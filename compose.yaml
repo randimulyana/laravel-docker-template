@@ -1,0 +1,204 @@
+# Base image shared by the PHP-FPM based services.
+x-app-base: &app-base
+  build:
+    context: .
+    dockerfile: docker/php/Dockerfile
+    target: dev
+    args:
+      PHP_VERSION: ${PHP_VERSION:-8.4}
+      INSTALL_XDEBUG: ${INSTALL_XDEBUG:-false}
+      UID: ${UID:-1000}
+      GID: ${GID:-1000}
+  image: ${COMPOSE_PROJECT_NAME:-laravel}/app:dev
+  working_dir: /var/www/html
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 10s
+  volumes:
+    - ./:/var/www/html
+    - composer_cache:/home/www-data/.composer/cache
+  environment:
+    COMPOSER_CACHE_DIR: /home/www-data/.composer/cache
+    XDEBUG_MODE: ${XDEBUG_MODE:-off}
+    XDEBUG_CONFIG: client_host=host.docker.internal client_port=${XDEBUG_PORT:-9003}
+    PHP_IDE_CONFIG: serverName=${COMPOSE_PROJECT_NAME:-laravel}.test
+  extra_hosts:
+    - host.docker.internal:host-gateway
+  networks:
+    - laravel
+
+name: ${COMPOSE_PROJECT_NAME:-laravel}
+
+services:
+  app:
+    <<: *app-base
+    command: ["php-fpm"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 2 bash -c '</dev/tcp/127.0.0.1/9000' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  nginx:
+    image: nginx:${NGINX_VERSION:-alpine}
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${APP_PORT:-8080}:80"
+    volumes:
+      - ./:/var/www/html:ro
+      - ./docker/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      app:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - laravel
+
+  mysql:
+    image: mysql:${MYSQL_VERSION:-8.4}
+    environment:
+      MYSQL_DATABASE: ${DB_DATABASE:-laravel}
+      MYSQL_USER: ${DB_USERNAME:-laravel}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-secret}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./docker/mysql/my.cnf:/etc/mysql/conf.d/zz-app.cnf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - laravel
+
+  redis:
+    image: redis:${REDIS_VERSION:-alpine}
+    command: ["redis-server", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+    networks:
+      - laravel
+
+  mailpit:
+    image: axllent/mailpit:${MAILPIT_VERSION:-latest}
+    environment:
+      MP_MAX_MESSAGES: 5000
+      MP_SMTP_AUTH_ACCEPT_ANY: 1
+      MP_SMTP_AUTH_ALLOW_INSECURE: 1
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${MAILPIT_PORT:-8025}:8025"
+    restart: unless-stopped
+    networks:
+      - laravel
+
+  # Database UI for local development. Login with the DB_USERNAME/DB_PASSWORD
+  # (or MYSQL_ROOT_PASSWORD for the root account) from .env.
+  phpmyadmin:
+    image: phpmyadmin:${PHPMYADMIN_VERSION:-latest}
+    environment:
+      PMA_HOST: mysql
+      PMA_PORT: 3306
+      UPLOAD_LIMIT: 64M
+      TZ: ${TZ:-UTC}
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${PHPMYADMIN_PORT:-8082}:80"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - laravel
+
+  queue:
+    <<: *app-base
+    # Run as the host user instead of root so files written to storage/ and
+    # bootstrap/cache stay writable on the host without chmod/chown.
+    user: "${UID:-1000}:${GID:-1000}"
+    command:
+      - sh
+      - -lc
+      - |
+        while [ ! -f artisan ]; do
+          echo "Waiting for a Laravel application (artisan not found yet)...";
+          sleep 3;
+        done
+        exec php artisan queue:work --tries=3 --timeout=90 --sleep=1
+    depends_on:
+      app:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  scheduler:
+    <<: *app-base
+    user: "${UID:-1000}:${GID:-1000}"
+    command:
+      - sh
+      - -lc
+      - |
+        while [ ! -f artisan ]; do
+          echo "Waiting for a Laravel application (artisan not found yet)...";
+          sleep 3;
+        done
+        exec php artisan schedule:work
+    depends_on:
+      app:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Vite dev server / asset builder. Opt-in via the "vite" profile:
+  #   make vite        -> start the dev server on http://localhost:5173
+  #   make assets      -> one-off `npm run build`
+  node:
+    image: node:${NODE_VERSION:-22}-alpine
+    profiles: ["vite"]
+    working_dir: /var/www/html
+    volumes:
+      - ./:/var/www/html
+      - node_modules:/var/www/html/node_modules
+    command:
+      - sh
+      - -lc
+      - |
+        [ -f package.json ] || { echo "No package.json found - is Laravel installed?"; exit 1; }
+        npm install
+        exec npm run dev -- --host 0.0.0.0 --port "${VITE_PORT:-5173}" --strictPort
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${VITE_PORT:-5173}:${VITE_PORT:-5173}"
+    restart: unless-stopped
+    networks:
+      - laravel
+
+networks:
+  laravel:
+    driver: bridge
+
+volumes:
+  mysql_data:
+  composer_cache:
+  node_modules:
